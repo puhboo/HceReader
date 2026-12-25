@@ -83,6 +83,10 @@ public class MainActivity extends Activity {
     private static final long[] TEST_PACING_DELAYS_MS = {0L, 200L, 700L, 2000L, 4000L};
     private static final String TEST_MARKER_DECLINE = "WHTESTD1";
     private static final String TEST_MARKER_STAGE = "WHTESTD2";
+    // Long pacing gaps let the reader's background presence check drop the tag.
+    // A neutral GET CHALLENGE keeps the ISO-DEP link alive without touching EMV state.
+    private static final byte[] KEEPALIVE_APDU = {0x00, (byte) 0x84, 0x00, 0x00, 0x00};
+    private static final long KEEPALIVE_INTERVAL_MS = 500L;
     private volatile String configuredAmount = "0.01";
     private volatile Currency configuredCurrency = CURRENCIES[0];
     private volatile int configuredScenario = SCENARIO_NORMAL;
@@ -441,7 +445,7 @@ public class MainActivity extends Activity {
             }
 
             // 1. SELECT PPSE
-            pace("SELECT PPSE");
+            pace(isoDep, "SELECT PPSE");
             byte[] ppseResponse = transceive(isoDep, SELECT_PPSE);
             logApdu("SELECT PPSE", ppseResponse);
             if (!isSuccess(ppseResponse)) {
@@ -460,7 +464,7 @@ public class MainActivity extends Activity {
             appendLog("Using AID: " + hex(selectedAid));
 
             // 2. SELECT AID
-            pace("SELECT AID");
+            pace(isoDep, "SELECT AID");
             byte[] selectResponse = transceive(isoDep, buildSelectAid(selectedAid));
             logApdu("SELECT AID", selectResponse);
             if (!isSuccess(selectResponse)) {
@@ -492,7 +496,7 @@ public class MainActivity extends Activity {
             }
 
             // 3. GET PROCESSING OPTIONS
-            pace("GPO");
+            pace(isoDep, "GPO");
             byte[] gpoData = buildDolData(pdol, null);
             byte[] gpoResponse = transceive(isoDep, buildGpo(gpoData));
             logApdu("GPO(" + hex(gpoData) + ")", gpoResponse);
@@ -534,7 +538,7 @@ public class MainActivity extends Activity {
                     int last = afl[p + 2] & 0xFF;
                     if (sfi == 0 || first == 0 || last == 0) continue;
                     for (int rec = first; rec <= last && rec <= 20; rec++) {
-                        pace("READ sfi=" + sfi + " rec=" + rec);
+                        pace(isoDep, "READ sfi=" + sfi + " rec=" + rec);
                         byte[] rr = transceive(isoDep, buildReadRecord(rec, sfi));
                         logApdu("READ sfi=" + sfi + " rec=" + rec, rr);
                         if (isSuccess(rr)) {
@@ -563,7 +567,7 @@ public class MainActivity extends Activity {
                     appendLog("No CDOL1; sending GENERATE AC with empty data");
                 }
                 byte[] acData = buildDolData(gacDol, aip);
-                pace("GENERATE AC (ARQC)");
+                pace(isoDep, "GENERATE AC (ARQC)");
                 byte[] arqcResponse = transceive(isoDep, buildGac(0x80, acData));
                 logApdu("GAC ARQC", arqcResponse);
                 byte[] cid = findTlv(arqcResponse, 0, arqcResponse.length, 0x9F27);
@@ -578,7 +582,7 @@ public class MainActivity extends Activity {
                     // 6. Simulated issuer approval -> second GENERATE AC (TC)
                     byte[] cdolForFinal = cdol2 != null ? cdol2 : gacDol;
                     byte[] finalData = buildDolData(cdolForFinal, aip);
-                    pace("GENERATE AC (TC)");
+                    pace(isoDep, "GENERATE AC (TC)");
                     byte[] tcResponse = transceive(isoDep, buildGac(0x40, finalData));
                     logApdu("GAC TC (simulated approval)", tcResponse);
                     appendLog("CID: " + hex(findTlv(tcResponse, 0, tcResponse.length, 0x9F27))
@@ -597,13 +601,28 @@ public class MainActivity extends Activity {
         }
     }
 
-    private void pace(String label) {
+    private void pace(IsoDep isoDep, String label) throws IOException {
         long ms = sessionPacingMs;
         if (ms <= 0) return;
         appendLog("Pacing " + ms + "ms before " + label);
-        try {
-            Thread.sleep(ms);
-        } catch (InterruptedException ignored) {
+        long deadline = System.nanoTime() + ms * 1_000_000L;
+        while (true) {
+            long remainingMs = (deadline - System.nanoTime()) / 1_000_000L;
+            if (remainingMs <= 0) return;
+            long sleepMs = Math.min(remainingMs, KEEPALIVE_INTERVAL_MS);
+            try {
+                Thread.sleep(sleepMs);
+            } catch (InterruptedException ignored) {
+                return;
+            }
+            remainingMs = (deadline - System.nanoTime()) / 1_000_000L;
+            if (remainingMs <= 0) return;
+            try {
+                isoDep.transceive(KEEPALIVE_APDU);
+            } catch (IOException e) {
+                appendLog("Keep-alive failed: " + e);
+                throw e;
+            }
         }
     }
 
